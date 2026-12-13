@@ -61,13 +61,20 @@
   edits made since jj last ran there were deleted with the folder.
 - Removing a jj workspace whose folder is gone works with newer jj, which
   lists no folder for it.
-- `server_dir` must be a folder only you can use, since anyone who can
-  reach a socket in it can run code in that server. It is created with
-  mode 700, and a looser mode is tightened. A `server_dir` that belongs to
-  another user or is a link is not used: no server there is started,
-  listed or sent Lua, and plex says why. This matters for the
-  `$TMPDIR/nvim-projects-<user>` fallback without `$XDG_RUNTIME_DIR`, which
-  another user on the machine could create first.
+- Works the same on Windows, macOS and Linux, and on Windows without WSL.
+  A server now listens at nvim's own default address (a named pipe on
+  Windows, a socket in nvim's private run folder elsewhere) instead of
+  `<server_dir>/<project>/<ws>.sock`, and records that address in
+  `<server_dir>/<project>/<ws>.json` while it runs. `server_dir` now
+  defaults to `stdpath('state')/plex/servers`. Since nvim already keeps its
+  addresses to you alone, `server_dir` needs no special permissions, and
+  the 104-byte socket path limit on macOS no longer applies. Servers that
+  are already running when you update are not found: stop them first.
+- A workspace whose server is not running has no `addr` in `workspaces()`
+  and `current()`, and `run()` asks nothing of it. Before, `addr` was the
+  socket path, running or not.
+- Two nvims connecting to the same workspace at once start one server, not
+  two.
 - Removing a git worktree whose `git status` fails says why git failed,
   not only that it did.
 - `vcs()` reads the filesystem instead of running `jj root` and `git
@@ -85,8 +92,9 @@
   `label` and its `project`, besides `name` and `path`.
 - `current()` also gives `addr`, the address of the server of the workspace
   this nvim is in, to compare workspaces by.
-- `servers({ probe = false })` lists every socket in `server_dir` without
-  connecting to each, for a caller about to send each a request anyway.
+- `servers({ probe = false })` lists every server recorded in `server_dir`
+  without connecting to each, for a caller about to send each a request
+  anyway.
 
 ### plex.explorer
 

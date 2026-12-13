@@ -10,8 +10,9 @@ or git worktree), and see what all of them are doing from one Neovim.
 > be published sometime after the Neovim 0.13 release.
 
 > [!IMPORTANT]
-> Needs Neovim 0.12 or later. Supported on Windows only through WSL. Agent
-> states from Claude Code need Claude Code 2.1.326 or later.
+> Needs Neovim 0.12 or later. On Windows, plex.projects runs natively; the
+> rest is supported only through WSL. Agent states from Claude Code need
+> Claude Code 2.1.326 or later.
 
 ## Quick start
 

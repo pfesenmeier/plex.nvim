@@ -65,8 +65,8 @@ workspace and starts an agent there.
 
 ## Architecture
 
-Every workspace is its own headless nvim server, listening on a socket in
-`server_dir`. Your UI shows one server at a time and moves with `:connect`.
+Every workspace is its own headless nvim server, whose address is recorded
+in `server_dir`. Your UI shows one server at a time and moves with `:connect`.
 Nothing is shared in memory: agents live in the server they were started in,
 and other nvims learn about them only by asking it.
 
@@ -116,8 +116,8 @@ flowchart TB
 2. **Server to your terminal.** The server your UI is attached to forwards
    the most urgent status of its terminals to your terminal emulator.
 3. **Explorer to every server.** The explorer runs in the server your UI is
-   attached to. It sends a msgpack-RPC `nvim_exec_lua` request over every
-   socket in `server_dir`. The chunk runs in that server and returns its
+   attached to. It sends a msgpack-RPC `nvim_exec_lua` request to every
+   server recorded in `server_dir`. The chunk runs in that server and returns its
    terminals with their status, title and starting prompt. Requests don't
    block and give up after 2 seconds, so a hung server can't freeze the
    editor. A server that doesn't answer counts as not running.

@@ -16,7 +16,10 @@ page for installation, dependencies and common design principles.
 - A list of projects: folders you work in, each with a name, added with
   `:PlexProjectAdd` to a JSON file every nvim shares.
 - One headless nvim server per workspace of each project, started on
-  demand and listening on `<server_dir>/<project>/<workspace>.sock`.
+  demand. Each listens at nvim's own default address (a named pipe on
+  Windows, a socket in nvim's private run folder elsewhere), so it works the
+  same on every platform, and records it in
+  `<server_dir>/<project>/<workspace>.json` while it runs.
   Workspaces are jj workspaces in a jj repo and git worktrees in any other
   git repo. The project's own folder is its `default` workspace, so a folder
   in no repo has just that one.
@@ -100,9 +103,8 @@ vim.keymap.set('n', '<Leader>wq', p.quit, { desc = 'Quit workspace' })
   -- JSON list of projects that `:PlexProjectAdd` appends to
   store = vim.fn.stdpath('data') .. '/projects.json',
 
-  -- Where each workspace's nvim listens ($TMPDIR/nvim-projects-<user>
-  -- without $XDG_RUNTIME_DIR)
-  server_dir = vim.fn.stdpath('run') .. '/projects',
+  -- Where running servers record their addresses
+  server_dir = vim.fn.stdpath('state') .. '/plex/servers',
 
   -- Where new workspaces go
   workspace_dir = vim.fn.stdpath('data') .. '/workspaces',

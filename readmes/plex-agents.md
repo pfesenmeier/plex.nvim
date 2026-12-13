@@ -26,8 +26,8 @@ page for installation, dependencies and common design principles.
 
 ## Servers
 
-Agents run in terminal buffers of nvim servers, addressed by the socket they
-listen at. Which servers it lists:
+Agents run in terminal buffers of nvim servers, each reached at the address
+it listens at. Which servers it lists:
 
 - With [plex.projects](plex-projects.md) set up, every running workspace
   server. Each agent's `server` then has its `project` and `workspace`.

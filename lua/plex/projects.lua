@@ -102,11 +102,14 @@
 ---   vim.keymap.set('n', '<Leader>wq', function() PlexProjects.quit() end, { desc = 'Quit workspace' })
 ---   vim.keymap.set('n', '<Leader>gv', '<Cmd>PlexProjectVcs<CR>', { desc = 'jjui / lazygit' })
 --- <
---- # Limitations ~
+--- # Servers ~
 ---
---- - Supported on Windows only through WSL: servers listen on Unix sockets.
---- - On macOS a socket path is capped at 104 bytes, so long project and
----   workspace names can fail to start a server.
+--- Each server listens at nvim's own default address (|v:servername|): a
+--- named pipe on Windows, a socket in nvim's private run folder elsewhere. So
+--- it works the same on Windows, macOS and Linux, and only you can reach it.
+--- As it starts, a server records that address in
+--- `<server_dir>/<project>/<workspace>.json`; as it quits, it deletes the
+--- record. A record whose server no longer answers is deleted when found.
 ---@tag PlexProjects
 
 local rpc = require('plex.internal.rpc')
@@ -130,7 +133,6 @@ PlexProjects.setup = function(config)
   PlexProjects.config = vim.tbl_extend('force', H.default_config, config or {})
   H.store_cache = {}
   H.pool = nil
-  H.servers().trusted()
   H.create_commands()
 end
 
@@ -145,13 +147,8 @@ end
 --- server re-reads it when it changes, so a project added in one shows up in
 --- all. Point it at a file in your dotfiles to keep the list with them.
 ---
---- `server_dir` - where servers listen, as `<server_dir>/<project>/<ws>.sock`.
---- It must be the same in every nvim. Without `$XDG_RUNTIME_DIR` (e.g. on
---- macOS) `stdpath('run')` differs per process, so `$TMPDIR` is used instead.
---- Anyone who can reach a socket there can run code in that server, so it
---- must be a folder only you can use: it is created with mode 700, a looser
---- mode is tightened, and one that is a link or belongs to another user is
---- not used at all, with no server started or reached.
+--- `server_dir` - where running servers record their addresses, as
+--- `<server_dir>/<project>/<ws>.json`. It must be the same in every nvim.
 ---
 --- `workspace_dir` - new workspaces go in
 --- `<workspace_dir>/<project>/<workspace>`, outside the repo, so they never
@@ -162,15 +159,9 @@ PlexProjects.config = {
   store = vim.fn.stdpath('data') .. '/projects.json',
   --minidoc_replace_end
 
-  -- Where servers listen
-  --minidoc_replace_start server_dir = <stdpath('run')>/projects, -- $TMPDIR/nvim-projects-<user> without $XDG_RUNTIME_DIR
-  server_dir = (function()
-    if vim.env.XDG_RUNTIME_DIR and vim.env.XDG_RUNTIME_DIR ~= '' then
-      return vim.fn.stdpath('run') .. '/projects'
-    end
-    local tmp = (vim.env.TMPDIR or '/tmp'):gsub('/+$', '')
-    return tmp .. '/nvim-projects-' .. (vim.env.USER or vim.env.LOGNAME or 'user')
-  end)(),
+  -- Where running servers record their addresses
+  --minidoc_replace_start server_dir = <stdpath('state')>/plex/servers,
+  server_dir = vim.fn.stdpath('state') .. '/plex/servers',
   --minidoc_replace_end
 
   -- Where new workspaces go
@@ -192,16 +183,16 @@ PlexProjects.list = function()
 end
 
 --- The project and workspace this nvim is in, or nil outside any project.
---- A project server knows by its own socket, whatever its cwd. Any other nvim
+--- A project server knows by its own record, whatever its cwd. Any other nvim
 --- goes by cwd: a project's folder, or one of its workspaces under
 --- `workspace_dir`. Read from the filesystem rather than jj or git, so it is
 --- cheap enough for a statusline.
----@return { index: integer, name: string, path: string, workspace: string?, addr: string }?
+---@return { index: integer, name: string, path: string, workspace: string?, addr: string? }?
 ---   `index` is its place in |PlexProjects.list()|. `workspace` is nil in a
 ---   project whose folder is in no jj or git repo. `addr` is the address of
 ---   the workspace's server, its `default` one when `workspace` is nil, as
----   |PlexProjects.servers()| gives it: compare by it to tell whether a
----   workspace is this one.
+---   |PlexProjects.servers()| gives it, or nil when it is not running:
+---   compare by it to tell whether a workspace is this one.
 PlexProjects.current = function()
   local index = H.load_store()
   local found, ws
@@ -335,7 +326,7 @@ end
 --- in these.
 ---
 --- Each server is checked to answer. With `opts.probe = false` it is not:
---- every socket in `server_dir` is listed, a stale one too, for a caller that
+--- every server recorded in `server_dir` is listed, a dead one too, for a caller that
 --- is about to send each a request anyway, which fails just as fast for one
 --- that is gone (|PlexAgents.list()| says which answered).
 ---@param opts { probe: boolean? }?
@@ -372,8 +363,7 @@ PlexProjects.ensure = function(name, ws)
     if not found then return end
     path = found.path
   end
-  if not H.servers().start(addr, path) then return end
-  return addr
+  return H.servers().start(name, ws, path)
 end
 
 --- Moves the UI to the server of workspace `ws` (default `default`) of
@@ -481,7 +471,7 @@ end
 ---     project = 'nvim',        -- the project's name
 ---     name = 'feature',        -- `default` for the project's own folder
 ---     path = '/…/feature',     -- its folder; '' when jj names none
----     addr = '/…/feature.sock',-- its server's address, running or not
+---     addr = '//./pipe/nvim.42.0', -- its server's address; nil when not running
 ---     label = 'nvim/feature',  -- see |PlexProjects.label()|
 ---   }
 --- <
@@ -862,7 +852,7 @@ end
 ---@field project string
 ---@field name string `default` for the project's own folder
 ---@field path string? its folder; nil when not known
----@field addr string its server's address
+---@field addr string? its server's address; nil when it is not running
 ---@field label string
 H.workspace = function(name, ws, path)
   ws = ws or 'default'
@@ -1007,14 +997,15 @@ end
 
 -- Servers --------------------------------------------------------------------
 
--- The pool of servers in `server_dir`, made again when it changes
+-- The pool of servers recorded in `server_dir`, made again when it changes
 H.servers = function()
   local dir = PlexProjects.config.server_dir
   if not H.pool or H.pool.dir ~= dir then H.pool = servers.new(dir, H.notify) end
   return H.pool
 end
 
--- Address of the server of workspace `ws` of project `name`
+-- Address of the server of workspace `ws` of project `name` as recorded, or
+-- nil when it has none
 H.sock_for = function(name, ws) return H.servers().addr(name, ws) end
 
 -- Project and workspace this process serves, or nil when it is no project

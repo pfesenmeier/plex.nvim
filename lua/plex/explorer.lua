@@ -178,7 +178,7 @@
 --- # Architecture ~
 ---
 --- Every workspace of every project is its own headless nvim server (see
---- |plex.projects|), listening on a socket in `server_dir`. Your terminal runs
+--- |plex.projects|), its address recorded in `server_dir`. Your terminal runs
 --- one more nvim, the UI, which shows one server at a time and moves between
 --- them with `:connect`. Nothing is shared in memory: agents live in the
 --- server they were started in, and other nvims learn about them only by
@@ -190,7 +190,7 @@
 ---  |  | nvim UI (TUI)                |  |
 ---  |  +---------------+--------------+  |
 ---  +------------------|-----------------+
----                     | :connect <sock>, one server at a time
+---                     | :connect <addr>, one server at a time
 ---                     v
 ---  +------------------------------------+         +---------------------------+
 ---  | server nvim/default  (on screen)   |   RPC   | server nvim/feature       |
@@ -206,7 +206,7 @@
 ---                                                 |   [agent terminal]        |
 ---                                                 +---------------------------+
 ---
----  RPC    msgpack-RPC `nvim_exec_lua` over <server_dir>/<project>/<ws>.sock:
+---  RPC    msgpack-RPC `nvim_exec_lua` to the address each server records:
 ---         list agents, start or stop one, show its buffer, quit the server
 ---  reply  each terminal's plex.term status, title and starting prompt
 ---  store  every server reads and writes the same projects.json
@@ -225,7 +225,7 @@
 ---
 --- 3. PlexExplorer to every server. The explorer runs in the server the UI is
 ---    attached to. To list agents it sends a msgpack-RPC `nvim_exec_lua`
----    request over every socket in `server_dir`. The chunk runs in that server
+---    request to every server recorded in `server_dir`. The chunk runs in that server
 ---    and returns its terminal buffers with their |plex.term| status, terminal
 ---    title and starting prompt. Requests go out at once without blocking and
 ---    give up after 2 seconds, so a hung server cannot freeze the editor. A
@@ -234,7 +234,7 @@
 --- 4. Actions. `=` and `<CR>` send the same kind of request: start an agent
 ---    (a new terminal running `agent_cmd`), delete its terminal, switch to
 ---    its buffer before `:connect`, or quit a server. A server that is not
----    running is started first with `nvim --listen <sock> --headless`.
+---    running is started first with `nvim --headless`.
 ---
 --- 5. The project list. Projects live in the `store` file of
 ---    |PlexProjects.config|. Every server re-reads it when it changes, so a

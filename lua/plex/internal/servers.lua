@@ -1,56 +1,67 @@
--- The nvim servers of 'plex.projects': one headless nvim per workspace,
--- listening at `<dir>/<project>/<workspace>.sock`. Starts, finds, asks and
--- stops them. Knows sockets, not projects. Internal: no setup, no global, no
--- docs of its own.
+-- The nvim servers of 'plex.projects': one headless nvim per workspace. Starts,
+-- finds, asks and stops them. Knows servers, not projects. Internal: no setup,
+-- no global, no docs of its own.
 --
--- `Servers.new(dir, notify)` gives a pool for one `dir`. Every function of a
--- pool that reaches a server first checks that `dir` is a folder of this
--- user's alone (see `pool.trusted()`), so no caller can forget to; and
--- `pool.stop()` refuses to discard unsaved changes unless forced, so no caller
--- can forget that either.
+-- A server listens at nvim's own default address (a named pipe on Windows, a
+-- socket in nvim's private run folder elsewhere), so it works the same on
+-- every platform and only this user can reach it. Each server writes that
+-- address to a record, `<dir>/<project>/<workspace>.json`, as it starts and
+-- deletes it as it quits. Finding a server means reading its record.
+--
+-- `Servers.new(dir, notify)` gives a pool for one `dir`. `pool.stop()` refuses
+-- to discard unsaved changes unless forced, so no caller can forget to.
 local rpc = require('plex.internal.rpc')
 
 local Servers = {}
 local H = {}
 
---- A pool of the servers listening in `dir`. `notify(msg, level)` is told
---- what went wrong where a caller has nothing to say it with: why `dir` is
---- not used (once per reason), and why a server did not start.
+--- How long `pool.start()` waits for a new server to record its address.
+Servers.start_timeout_ms = 5000
+
+--- Ex command for `nvim --cmd` that makes that nvim record its own address at
+--- `record`, and delete the record when it quits. Self-contained, as it runs
+--- before any plugin is on 'runtimepath'. One line, so it survives being
+--- passed as a command-line argument on every platform.
+---@param record string
+---@return string
+Servers.register_cmd = function(record)
+  local code = H.code_register:gsub('%s*\n%s*', ' ')
+  return 'lua ' .. code .. ('(%q)'):format(record)
+end
+
+--- Makes this nvim the server of record `record`, as `Servers.register_cmd()`
+--- does for a new one. For tests, and for an nvim started by hand.
+---@param record string
+Servers.register = function(record) vim.cmd(Servers.register_cmd(record)) end
+
+--- A pool of the servers recorded in `dir`. `notify(msg, level)` is told why a
+--- server did not start, as a caller has nothing to say it with.
 ---@param dir string
 ---@param notify fun(msg: string, level: string?)
 ---@return plex.ServerPool
 Servers.new = function(dir, notify)
   ---@class plex.ServerPool
   local pool = { dir = dir }
-  local warned = {}
+  local root = vim.fs.normalize(dir)
 
-  --- Address of the server of workspace `ws` (default `default`) of project
-  --- `name`, running or not.
-  pool.addr = function(name, ws)
-    return dir .. '/' .. name .. '/' .. (ws or 'default') .. '.sock'
+  --- Path of the record of workspace `ws` (default `default`) of project
+  --- `name`, whether it exists or not.
+  pool.record = function(name, ws)
+    return root .. '/' .. name .. '/' .. (ws or 'default') .. '.json'
   end
 
-  --- True when servers may listen in `dir`: a folder of this user's that no
-  --- one else can use, creating it or tightening its mode as needed.
-  --- Otherwise a socket there may be someone else's, who would see the Lua
-  --- sent to it and could take over the UI on `:connect`, so it is false,
-  --- after saying why once.
-  pool.trusted = function()
-    local why = H.distrust(dir)
-    if not why then return true end
-    if not warned[why] then
-      warned[why] = true
-      local msg = '`server_dir` %s %s, so no servers are used: remove it, or set '
-        .. 'another `server_dir`'
-      notify(msg:format(dir, why), 'ERROR')
-    end
-    return false
-  end
+  --- Address of the server of workspace `ws` of project `name` as its record
+  --- gives it, or nil when it has none. The server may since have died: see
+  --- `pool.probe()`.
+  ---@param name string
+  ---@param ws string?
+  ---@return string?
+  pool.addr = function(name, ws) return (H.read(pool.record(name, ws)) or {}).addr end
 
-  --- True when a server answers at `addr`.
+  --- True when a server answers at `addr`. False for nil.
+  ---@param addr string?
   pool.probe = function(addr)
-    if not vim.uv.fs_stat(addr) then return false end
-    if not pool.trusted() then return false end
+    if type(addr) ~= 'string' or addr == '' then return false end
     local ok, chan = pcall(vim.fn.sockconnect, 'pipe', addr, { rpc = true })
     if not ok or chan == 0 then return false end
     pcall(vim.fn.chanclose, chan)
@@ -58,19 +69,23 @@ Servers.new = function(dir, notify)
   end
 
   --- Workspaces of project `name` whose server is running, `default` first,
-  --- then by name. With `probe = false`, those with a socket, whether it
-  --- answers or not.
+  --- then by name. A record whose server no longer answers is deleted. With
+  --- `probe = false`, every workspace with a recorded address, unchecked.
   ---@param name string
   ---@param probe boolean?
   ---@return string[]
   pool.running = function(name, probe)
-    if not pool.trusted() then return {} end
-    local sub = dir .. '/' .. name
+    local sub = root .. '/' .. name
     local out = {}
     for _, f in ipairs(vim.fn.isdirectory(sub) == 1 and vim.fn.readdir(sub) or {}) do
-      local ws = f:match('^(.+)%.sock$')
-      if ws and (probe == false or pool.probe(pool.addr(name, ws))) then
-        out[#out + 1] = ws
+      local ws = f:match('^(.+)%.json$')
+      local rec = ws and H.read(sub .. '/' .. f)
+      if rec and rec.addr then
+        if probe == false or pool.probe(rec.addr) then
+          out[#out + 1] = ws
+        else
+          H.forget(sub .. '/' .. f, rec)
+        end
       end
     end
     table.sort(out, function(a, b)
@@ -80,57 +95,70 @@ Servers.new = function(dir, notify)
     return out
   end
 
-  --- Project and workspace this process serves, by its own listen address,
-  --- or nil when it serves none in `dir`.
+  --- Project and workspace this process serves, by the record it wrote, or
+  --- nil when it serves none in `dir`.
   ---@return string? project
   ---@return string? workspace
   pool.serving = function()
-    local prefix = dir .. '/'
-    for _, addr in ipairs(vim.fn.serverlist()) do
-      if vim.startswith(addr, prefix) then
-        local name, ws = addr:sub(#prefix + 1):match('^([^/]+)/([^/]+)%.sock$')
-        if name then return name, ws end
-      end
-    end
+    local rec = vim.g.plex_record
+    if type(rec) ~= 'string' then return end
+    rec = vim.fs.normalize(rec)
+    if not vim.startswith(rec, root .. '/') then return end
+    return rec:sub(#root + 2):match('^([^/]+)/([^/]+)%.json$')
   end
 
-  --- Starts a headless server at `addr` with its cwd at `path`, and waits up
-  --- to 2 seconds for it to answer. True when it does.
-  ---@param addr string
+  --- Starts a headless server for workspace `ws` of project `name` with its
+  --- cwd at `path`, and waits for it to answer. Its address, or nil when it
+  --- did not come up. A server another nvim is starting at the same time is
+  --- waited for rather than started twice; one already running is returned.
+  ---@param name string
+  ---@param ws string
   ---@param path string
-  ---@return boolean
-  pool.start = function(addr, path)
-    -- macOS caps a socket path at 104 bytes; nvim would fail to listen
-    if #addr > 103 then
-      local fix =
-        'use a shorter project or workspace name, or a shorter `server_dir`'
-      notify(('socket path is too long (%d bytes): %s'):format(#addr, fix), 'ERROR')
-      return false
+  ---@return string?
+  pool.start = function(name, ws, path)
+    local record = pool.record(name, ws)
+    vim.fn.mkdir(vim.fs.dirname(record), 'p')
+    local claimed = H.claim(record)
+    if not claimed then
+      local rec = H.read(record)
+      if rec and rec.addr and pool.probe(rec.addr) then return rec.addr end
+      -- a dead server's record, or a start that never finished
+      if (rec and rec.addr) or not H.starting(record) then
+        H.forget(record, rec)
+        claimed = H.claim(record)
+      end
     end
-    if not pool.trusted() then return false end
-    vim.fn.mkdir(vim.fs.dirname(addr), 'p', tonumber('700', 8))
-    -- progpath, not 'nvim': run the same nvim binary as this one
-    vim.fn.jobstart({
-      vim.v.progpath ~= '' and vim.v.progpath or 'nvim',
-      '--listen',
-      addr,
-      '--headless',
-      '--cmd',
-      'cd ' .. vim.fn.fnameescape(path),
-      -- A headless server has no terminal to ask for its background color, so
-      -- it would default to dark. Copy this one's, which came from the terminal.
-      '--cmd',
-      'set background=' .. vim.o.background,
-    }, { detach = true })
-    if not vim.wait(2000, function() return pool.probe(addr) end, 50) then
-      local fix = ('run `nvim --headless --listen %s` in %s to see why'):format(
-        addr,
-        path
-      )
-      notify(('the server did not start in 2 seconds: %s'):format(fix), 'ERROR')
-      return false
+
+    if claimed then
+      -- progpath, not 'nvim': run the same nvim binary as this one
+      vim.fn.jobstart({
+        vim.v.progpath ~= '' and vim.v.progpath or 'nvim',
+        '--headless',
+        '--cmd',
+        Servers.register_cmd(record),
+        '--cmd',
+        'cd ' .. vim.fn.fnameescape(path),
+        -- A headless server has no terminal to ask for its background color,
+        -- so it would default to dark. Copy this one's, which came from the
+        -- terminal.
+        '--cmd',
+        'set background=' .. vim.o.background,
+      }, {
+        detach = true,
+        -- an inherited listen address would replace nvim's default one
+        env = { NVIM_LISTEN_ADDRESS = '' },
+      })
     end
-    return true
+
+    local addr
+    local up = vim.wait(Servers.start_timeout_ms, function()
+      addr = pool.addr(name, ws)
+      return pool.probe(addr)
+    end, 50)
+    if up then return addr end
+    if claimed then H.forget(record, H.read(record)) end
+    local fix = ('run `nvim --headless` in %s to see why'):format(path)
+    notify(('the server did not start in time: %s'):format(fix), 'ERROR')
   end
 
   --- Stops the servers at `addrs`. Stops none while one has buffers with
@@ -158,10 +186,10 @@ Servers.new = function(dir, notify)
   end
 
   --- Runs Lua chunk `code` in the server at `addr`, as |rpc.run()| does, or
-  --- in process when `addr` is this nvim. Nil without asking when `dir` is
-  --- not trusted.
+  --- in process when `addr` is this nvim. Nil without asking when `addr` is
+  --- nil, as for a server that is not running.
   pool.run = function(addr, code, args, on_done)
-    if not rpc.is_self(addr) and not pool.trusted() then
+    if addr == nil then
       if on_done then vim.schedule(function() on_done(nil) end) end
       return
     end
@@ -172,6 +200,68 @@ Servers.new = function(dir, notify)
 end
 
 -- Helpers --------------------------------------------------------------------
+
+-- Run in a new server by `--cmd`, called with its record's path. Writes
+-- `{ addr, pid }` there through a temporary file renamed into place, so no
+-- reader sees half of it, and deletes it on the way out unless another server
+-- has replaced it since. `vim.g.plex_record` tells the server which it is.
+-- Written to be joined into one line: no comments, no `|`.
+H.code_register = [[
+  (function(record)
+    local addr = vim.v.servername
+    if addr == '' then return end
+    vim.g.plex_record = record
+    local tmp = record .. '.' .. vim.fn.getpid() .. '.tmp'
+    local text = vim.json.encode({ addr = addr, pid = vim.fn.getpid() })
+    if vim.fn.writefile({ text }, tmp) ~= 0 then return end
+    if not vim.uv.fs_rename(tmp, record) then os.remove(tmp) return end
+    vim.api.nvim_create_autocmd('VimLeavePre', {
+      callback = function()
+        local ok, lines = pcall(vim.fn.readfile, record)
+        local ok2, rec = pcall(vim.json.decode, ok and table.concat(lines) or '')
+        if ok2 and type(rec) == 'table' and rec.addr == addr then os.remove(record) end
+      end,
+    })
+  end)
+]]
+
+-- The record at `path` as a table, or nil when there is none. A claim (see
+-- `H.claim()`), or a record that can't be parsed, reads as `{}`.
+H.read = function(path)
+  local fd = vim.uv.fs_open(path, 'r', 0)
+  if not fd then return end
+  local stat = vim.uv.fs_fstat(fd)
+  local data = stat and vim.uv.fs_read(fd, stat.size, 0)
+  vim.uv.fs_close(fd)
+  local ok, rec = pcall(vim.json.decode, data or '')
+  if ok and type(rec) == 'table' then return rec end
+  return {}
+end
+
+-- Creates the record at `path` empty, as a claim to start its server. Fails
+-- when it exists, even when another nvim creates it at the same moment.
+H.claim = function(path)
+  local fd = vim.uv.fs_open(path, 'wx', tonumber('600', 8))
+  if not fd then return false end
+  vim.uv.fs_write(fd, '{}', 0)
+  vim.uv.fs_close(fd)
+  return true
+end
+
+-- True when the record at `path` is young enough that its server may still be
+-- starting
+H.starting = function(path)
+  local stat = vim.uv.fs_stat(path)
+  if not stat then return false end
+  return (os.time() - stat.mtime.sec) * 1000 < Servers.start_timeout_ms
+end
+
+-- Deletes the record at `path`, unless it changed since it read as `rec`: a
+-- server may have just written its own over a dead one's
+H.forget = function(path, rec)
+  local now = H.read(path)
+  if now and vim.deep_equal(now, rec or {}) then os.remove(path) end
+end
 
 -- Names of the buffers with unsaved changes, which stopping the server with
 -- `qa!` would lose
@@ -186,29 +276,17 @@ H.code_unsaved = [[
   return out
 ]]
 
--- Why `dir` must not hold servers, or nil when it may: see `pool.trusted()`
-H.distrust = function(dir)
-  if not vim.uv.fs_lstat(dir) then vim.fn.mkdir(dir, 'p', tonumber('700', 8)) end
-  local stat = vim.uv.fs_lstat(dir)
-  if not stat then return "couldn't be created" end
-  if stat.type ~= 'directory' then return 'is not a folder' end
-  if stat.uid ~= vim.uv.getuid() then return 'belongs to another user' end
-  if bit.band(stat.mode, tonumber('077', 8)) ~= 0 then
-    if not vim.uv.fs_chmod(dir, tonumber('700', 8)) then
-      return 'is open to other users and its mode could not be set to 700'
-    end
-  end
-end
-
 -- Stops the server at `addr` with `qa!`, which discards unsaved changes, and
--- waits up to a second for `probe` to find it gone
+-- waits up to a second for `probe` to find it gone. The server deletes its own
+-- record as it quits.
 H.quit = function(addr, probe)
   local ok, chan = pcall(vim.fn.sockconnect, 'pipe', addr, { rpc = true })
   if not ok or chan == 0 then return end
   pcall(vim.rpcnotify, chan, 'nvim_command', 'qa!')
-  pcall(vim.fn.chanclose, chan)
+  -- Closed only once the server is gone: on Windows, closing a named pipe
+  -- right away drops the `qa!` that is still waiting to be written
   vim.wait(1000, function() return not probe(addr) end, 50)
-  pcall(os.remove, addr)
+  pcall(vim.fn.chanclose, chan)
 end
 
 return Servers

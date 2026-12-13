@@ -60,7 +60,9 @@ end
 -- sends the msgpack-rpc request over a plain pipe and gives up after
 -- `Rpc.timeout_ms`.
 H.lua_async = function(addr, code, args, on_done)
-  local pipe = vim.uv.fs_stat(addr) and vim.uv.new_pipe(false)
+  -- Not checked to exist first: a Windows named pipe is no file. A missing
+  -- address fails the connect below just as fast.
+  local pipe = vim.uv.new_pipe(false)
   if not pipe then
     return vim.schedule(function() on_done(nil) end)
   end

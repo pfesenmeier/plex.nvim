@@ -9,40 +9,26 @@ local project_names = { 'alpha', 'beta', 'gamma', 'delta' }
 local temp_roots = {}
 local servers = {}
 
---- Socket of the server labelled `label`, e.g. 'beta' or 'beta/feature',
---- with its folder created.
-local sock_of = function(root, label)
-  local name, ws = label:match('^([^/]+)/(.+)$')
-  name, ws = name or label, ws or 'default'
-  vim.fn.mkdir(root .. '/servers/' .. name, 'p')
-  return root .. '/servers/' .. name .. '/' .. ws .. '.sock'
-end
+-- Address of each server `start_server()` started, by label
+local addrs = {}
+local addr_of = function(label) return (assert(addrs[label], label)) end
 
 --- Starts a real headless nvim as the server labelled `name` (a project, or
 --- `<project>/<workspace>`), with `vim.g.tag` set to `name`.
 --- @return integer chan RPC channel to the server
 local start_server = function(root, name)
-  local sock = sock_of(root, name)
-  local job = vim.fn.jobstart({ 'nvim', '--clean', '--headless', '--listen', sock })
-  local chan
-  local up = vim.wait(5000, function()
-    local ok, c = pcall(vim.fn.sockconnect, 'pipe', sock, { rpc = true })
-    if ok and c ~= 0 then chan = c end
-    return chan ~= nil
-  end, 20)
-  assert(up, 'server did not start: ' .. sock)
-  table.insert(servers, { job = job, chan = chan })
-  vim.rpcrequest(chan, 'nvim_exec_lua', 'vim.g.tag = ...', { name })
-  return chan
+  local s = helpers.start_server(root .. '/servers', name)
+  addrs[name] = s.addr
+  table.insert(servers, s)
+  vim.rpcrequest(s.chan, 'nvim_exec_lua', 'vim.g.tag = ...', { name })
+  return s.chan
 end
 
 local stop_servers = function()
   for _, s in ipairs(servers) do
-    pcall(vim.rpcnotify, s.chan, 'nvim_command', 'qa!')
-    pcall(vim.fn.chanclose, s.chan)
-    pcall(vim.fn.jobstop, s.job)
+    helpers.stop_server(s)
   end
-  servers = {}
+  servers, addrs = {}, {}
 end
 
 --- Sets up 'plex.projects' over real project folders and 'plex.agents' with
@@ -85,9 +71,13 @@ end
 local connected = function() return child.lua_get('_G.connected') end
 
 --- Makes the child itself answer as the server labelled `label`, the way a
---- project server sees its own socket.
+--- project server knows itself by the record it wrote.
 local child_listen_as = function(root, label)
-  child.fn.serverstart(sock_of(root, label))
+  child.lua(
+    [[require('plex.internal.servers').register(...)]],
+    { helpers.record_of(root .. '/servers', label) }
+  )
+  addrs[label] = child.lua_get('vim.v.servername')
 end
 
 local T = new_set({
@@ -235,10 +225,13 @@ end
 T['M.list()']['says which servers answered'] = function()
   local root = setup_live()
   start_server(root, 'beta')
-  local answered = child.lua_get([[select(2, _G.ha.list(nil, {
+  local answered = child.lua_get(
+    [[select(2, _G.ha.list(nil, {
     { addr = _G.addr('beta'), label = 'beta' },
-    { addr = _G.addr('gamma'), label = 'gamma' },
-  }))]])
+    { addr = ..., label = 'gamma' },
+  }))]],
+    { helpers.dead_addr() }
+  )
   eq(answered, { [child.lua_get("_G.addr('beta')")] = true })
 end
 
@@ -271,7 +264,7 @@ T['M.open()']['shows a remote terminal in its server, then connects'] = function
   add_term(beta, '⏸') -- now current in beta
   child.lua('_G.ha.open(' .. agent_expr(first.bufnr) .. ')')
   eq(vim.rpcrequest(beta, 'nvim_get_current_buf'), first.bufnr)
-  eq(connected(), { sock_of(root, 'beta') })
+  eq(connected(), { addr_of('beta') })
 end
 
 T['M.open()']['shows a local terminal without connecting'] = function()
@@ -527,7 +520,7 @@ T['M.list()']['lists agents of every running project server'] = function()
   eq(child.lua_get('_G.ha.list()[2].server'), {
     project = 'beta',
     workspace = 'feature',
-    addr = sock_of(root, 'beta/feature'),
+    addr = addr_of('beta/feature'),
     label = 'beta/feature',
   })
 end
@@ -539,11 +532,11 @@ T['M.list()']['lists the servers that `servers` gives'] = function()
   local term = add_term(beta, '∿')
   child.lua(
     'local addr = ...; _G.ha.setup({ servers = function() return { { addr = addr, mine = true } } end })',
-    { sock_of(root, 'beta') }
+    { addr_of('beta') }
   )
   eq(
     child.lua_get('_G.ha.list()[1].server'),
-    { addr = sock_of(root, 'beta'), mine = true }
+    { addr = addr_of('beta'), mine = true }
   )
   eq(child.lua_get('#_G.ha.list()'), 1)
   eq(child.lua_get('_G.ha.list()[1].bufnr'), term.bufnr)

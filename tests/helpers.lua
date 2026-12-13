@@ -28,6 +28,10 @@ Helpers.new_child_neovim = function()
   child.setup = function()
     child.restart({ '-u', 'scripts/minimal_init.lua' })
     child.bo.readonly = false
+    -- Servers the child starts run without `--clean`, as for real. Point them
+    -- at a config folder that doesn't exist, so the user's own config stays
+    -- out of the tests.
+    child.lua([[vim.env.NVIM_APPNAME = 'plex-tests-no-config']])
   end
 
   child.set_lines = function(arr, start, finish)
@@ -160,6 +164,69 @@ Helpers.new_git_repo = function(files)
   Helpers.git(root, 'add', '.')
   Helpers.git(root, 'commit', '--quiet', '-m', 'base')
   return root
+end
+
+--- Project and workspace of a server label, 'beta' or 'beta/feature'.
+--- @param label string
+--- @return string name, string ws
+Helpers.split_label = function(label)
+  local name, ws = label:match('^([^/]+)/(.+)$')
+  return name or label, ws or 'default'
+end
+
+--- Record of the server labelled `label` in `server_dir`, with its folder
+--- created.
+--- @param server_dir string
+--- @param label string
+--- @return string
+Helpers.record_of = function(server_dir, label)
+  local name, ws = Helpers.split_label(label)
+  vim.fn.mkdir(server_dir .. '/' .. name, 'p')
+  return server_dir .. '/' .. name .. '/' .. ws .. '.json'
+end
+
+--- An address no server listens at, in this platform's form.
+--- @return string
+Helpers.dead_addr = function()
+  if vim.fn.has('win32') == 1 then
+    return '//./pipe/plex-test-dead-' .. vim.fn.getpid()
+  end
+  return vim.fn.tempname() .. '.sock'
+end
+
+--- Starts a real headless nvim as the server labelled `label`, recorded in
+--- `server_dir` the way 'plex.projects' starts one, and waits until it
+--- answers.
+--- @param server_dir string
+--- @param label string
+--- @return { job: integer, chan: integer, addr: string }
+Helpers.start_server = function(server_dir, label)
+  local record = Helpers.record_of(server_dir, label)
+  local register = require('plex.internal.servers').register_cmd(record)
+  local job = vim.fn.jobstart({ 'nvim', '--clean', '--headless', '--cmd', register })
+  local addr, chan
+  local up = vim.wait(5000, function()
+    local ok, rec = pcall(
+      function() return vim.json.decode(table.concat(vim.fn.readfile(record))) end
+    )
+    addr = ok and type(rec) == 'table' and rec.addr or nil
+    if not addr then return false end
+    local cok, c = pcall(vim.fn.sockconnect, 'pipe', addr, { rpc = true })
+    if cok and c ~= 0 then chan = c end
+    return chan ~= nil
+  end, 20)
+  assert(up, 'server did not start: ' .. label)
+  return { job = job, chan = chan, addr = addr }
+end
+
+--- Stops a server `Helpers.start_server()` started.
+--- @param s { job: integer, chan: integer }
+Helpers.stop_server = function(s)
+  pcall(vim.rpcnotify, s.chan, 'nvim_command', 'qa!')
+  -- on Windows a pipe closed at once drops the `qa!` not yet written
+  vim.fn.jobwait({ s.job }, 1000)
+  pcall(vim.fn.chanclose, s.chan)
+  pcall(vim.fn.jobstop, s.job)
 end
 
 --- Short change id of `revset`, used to prove `--keep-emptied` works.

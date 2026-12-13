@@ -1,6 +1,6 @@
--- 'plex.internal.servers' on its own: a pool of servers in one folder, its
--- trust in that folder, and stopping that never loses unsaved changes unasked.
--- 'tests/test_projects.lua' covers the same through 'plex.projects'.
+-- 'plex.internal.servers' on its own: a pool of servers recorded in one
+-- folder, starting each once, and stopping that never loses unsaved changes
+-- unasked. 'tests/test_projects.lua' covers the same through 'plex.projects'.
 local helpers = dofile('tests/helpers.lua')
 
 local child = helpers.new_child_neovim()
@@ -9,27 +9,39 @@ local new_set = MiniTest.new_set
 
 local temp = {}
 
---- A pool in a new folder, as `_G.pool`; notifications go to `_G.notes`
+--- A pool in a new folder, as `_G.pool`; notifications go to `_G.notes`.
+--- `_G.spawned` counts the servers it starts.
+--- @return string root, string server_dir
 local new_pool = function()
   local root = helpers.new_temp_dir()
   table.insert(temp, root)
   child.lua(
     [[
-    _G.notes = {}
+    _G.notes, _G.spawned = {}, 0
+    local jobstart = vim.fn.jobstart
+    vim.fn.jobstart = function(...)
+      _G.spawned = _G.spawned + 1
+      return jobstart(...)
+    end
     _G.pool = require('plex.internal.servers').new(..., function(msg)
       table.insert(_G.notes, msg)
     end)
   ]],
     { root .. '/servers' }
   )
-  return root
+  return root, root .. '/servers'
 end
 
---- Starts the server of `name`/`ws` in `root`, and returns its address
+--- Starts the server of `name`/`ws` in `root` through the pool, and returns
+--- its address
 local start = function(root, name, ws)
-  local addr = child.lua_get('_G.pool.addr(...)', { name, ws })
-  eq(child.lua_get('_G.pool.start(...)', { addr, root }), true)
+  local addr = child.lua_get('_G.pool.start(...)', { name, ws or 'default', root })
+  eq(type(addr), 'string')
   return addr
+end
+
+local read = function(path)
+  return vim.json.decode(table.concat(vim.fn.readfile(path)))
 end
 
 local T = new_set({
@@ -40,6 +52,8 @@ local T = new_set({
         if _G.pool then
           for _, name in ipairs({ 'alpha', 'beta' }) do
             local addrs = vim.tbl_map(function(ws) return _G.pool.addr(name, ws) end, _G.pool.running(name))
+            -- not the child itself, when a case made it a server
+            addrs = vim.tbl_filter(function(a) return a ~= vim.v.servername end, addrs)
             _G.pool.stop(addrs, true)
           end
         end
@@ -53,13 +67,58 @@ local T = new_set({
   },
 })
 
-T['addr()'] = function()
+T['record()'] = function()
+  local _, dir = new_pool()
+  dir = vim.fs.normalize(dir)
+  eq(child.lua_get([[_G.pool.record('alpha', 'one')]]), dir .. '/alpha/one.json')
+  eq(child.lua_get([[_G.pool.record('alpha')]]), dir .. '/alpha/default.json')
+end
+
+T['start()'] = new_set()
+
+T['start()']['records the address nvim chose, and runs there'] = function()
+  local root, dir = new_pool()
+  local addr = start(root, 'alpha', 'one')
+  eq(read(dir .. '/alpha/one.json').addr, addr)
+  eq(child.lua_get([[_G.pool.addr('alpha', 'one')]]), addr)
+  local cwd = child.lua_get('_G.pool.run(..., "return vim.fn.getcwd()")', { addr })
+  eq(vim.fs.normalize(cwd), vim.fs.normalize(root))
+end
+
+T['start()']['returns a running server rather than start another'] = function()
   local root = new_pool()
-  eq(
-    child.lua_get([[_G.pool.addr('alpha', 'one')]]),
-    root .. '/servers/alpha/one.sock'
-  )
-  eq(child.lua_get([[_G.pool.addr('alpha')]]), root .. '/servers/alpha/default.sock')
+  local addr = start(root, 'alpha')
+  eq(start(root, 'alpha'), addr)
+  eq(child.lua_get('_G.spawned'), 1)
+end
+
+T['start()']['waits for a server another nvim is starting'] = function()
+  local root, dir = new_pool()
+  -- another nvim's claim, made just now
+  vim.fn.writefile({ '{}' }, helpers.record_of(dir, 'alpha'))
+  child.lua('require("plex.internal.servers").start_timeout_ms = 300')
+  eq(child.lua_get([[_G.pool.start('alpha', 'default', ...)]], { root }), vim.NIL)
+  eq(child.lua_get('_G.spawned'), 0)
+  helpers.expect.match(child.lua_get('_G.notes[1]'), 'did not start in time')
+end
+
+T['start()']['replaces the record of a server that died'] = function()
+  local root, dir = new_pool()
+  local record = helpers.record_of(dir, 'alpha')
+  vim.fn.writefile({ vim.json.encode({ addr = helpers.dead_addr() }) }, record)
+  local addr = start(root, 'alpha')
+  eq(read(record).addr, addr)
+  eq(child.lua_get('_G.spawned'), 1)
+end
+
+T['start()']['replaces a claim that never became a server'] = function()
+  local root, dir = new_pool()
+  local record = helpers.record_of(dir, 'alpha')
+  vim.fn.writefile({ '{}' }, record)
+  local old = os.time() - 60
+  vim.uv.fs_utime(record, old, old)
+  local addr = start(root, 'alpha')
+  eq(read(record).addr, addr)
 end
 
 T['running()'] = new_set()
@@ -73,12 +132,47 @@ T['running()']['lists answering servers, default first'] = function()
   eq(child.lua_get([[_G.pool.running('alpha')]]), { 'default', 'feature', 'zed' })
 end
 
-T['running()']['without probing, lists a stale socket too'] = function()
-  local root = new_pool()
-  vim.fn.mkdir(root .. '/servers/alpha', 'p')
-  vim.fn.writefile({}, root .. '/servers/alpha/gone.sock')
-  eq(child.lua_get([[_G.pool.running('alpha')]]), {})
+T['running()']['deletes the record of a server that is gone'] = function()
+  local _, dir = new_pool()
+  local record = helpers.record_of(dir, 'alpha/gone')
+  vim.fn.writefile({ vim.json.encode({ addr = helpers.dead_addr() }) }, record)
   eq(child.lua_get([[_G.pool.running('alpha', false)]]), { 'gone' })
+  eq(child.lua_get([[_G.pool.running('alpha')]]), {})
+  eq(vim.fn.filereadable(record), 0)
+end
+
+T['running()']['leaves out a claim, which has no address yet'] = function()
+  local _, dir = new_pool()
+  vim.fn.writefile({ '{}' }, helpers.record_of(dir, 'alpha/starting'))
+  eq(child.lua_get([[_G.pool.running('alpha', false)]]), {})
+end
+
+T['serving()'] = new_set()
+
+T['serving()']['names the workspace of the record this nvim wrote'] = function()
+  local _, dir = new_pool()
+  eq(child.lua_get('{ _G.pool.serving() }'), {})
+  child.lua(
+    [[require('plex.internal.servers').register(...)]],
+    { helpers.record_of(dir, 'alpha/one') }
+  )
+  eq(child.lua_get('{ _G.pool.serving() }'), { 'alpha', 'one' })
+  eq(read(dir .. '/alpha/one.json').addr, child.lua_get('vim.v.servername'))
+end
+
+T['a server deletes its record as it quits'] = function()
+  local root, dir = new_pool()
+  local addr = start(root, 'alpha')
+  eq(child.lua_get('_G.pool.stop(...)', { { addr } }), true)
+  eq(vim.fn.filereadable(dir .. '/alpha/default.json'), 0)
+  eq(child.lua_get('_G.pool.probe(...)', { addr }), false)
+end
+
+T['run()'] = new_set()
+
+T['run()']['asks nothing for a server that is not running'] = function()
+  new_pool()
+  eq(child.lua_get('_G.pool.run(nil, "return 1")'), vim.NIL)
 end
 
 T['stop()'] = new_set()
@@ -103,39 +197,6 @@ T['stop()']['refuses while a server has unsaved changes, unless forced'] = funct
 
   eq(child.lua_get('_G.pool.stop(...)', { { one, two }, true }), true)
   eq(child.lua_get([[_G.pool.running('alpha')]]), {})
-end
-
-T['trusted()'] = new_set()
-
-T['trusted()']['makes the folder for this user alone'] = function()
-  local root = new_pool()
-  eq(child.lua_get('_G.pool.trusted()'), true)
-  local mode = vim.uv.fs_stat(root .. '/servers').mode
-  eq(('%o'):format(bit.band(mode, tonumber('777', 8))), '700')
-end
-
-T['trusted()']['a link is not trusted, and nothing reaches through it'] = function()
-  local root = helpers.new_temp_dir()
-  table.insert(temp, root)
-  vim.fn.mkdir(root .. '/real', 'p', tonumber('700', 8))
-  vim.uv.fs_symlink(root .. '/real', root .. '/link')
-  child.lua(
-    [[
-    _G.notes = {}
-    _G.pool = require('plex.internal.servers').new(..., function(msg)
-      table.insert(_G.notes, msg)
-    end)
-  ]],
-    { root .. '/link' }
-  )
-  local addr = child.lua_get([[_G.pool.addr('alpha')]])
-  eq(child.lua_get('_G.pool.trusted()'), false)
-  eq(child.lua_get('_G.pool.start(...)', { addr, root }), false)
-  eq(child.lua_get('_G.pool.run(...)', { addr, 'return 1' }), vim.NIL)
-  eq(child.lua_get([[_G.pool.running('alpha', false)]]), {})
-  -- said once
-  eq(#child.lua_get('_G.notes'), 1)
-  helpers.expect.match(child.lua_get('_G.notes[1]'), 'is not a folder')
 end
 
 return T

@@ -91,18 +91,18 @@ local cmds = function() return child.lua_get('_G.cmds') end
 
 local servers = {}
 
---- Socket of the server labelled `label`, e.g. 'beta' or 'beta/feature',
---- with its folder created.
 -- Project and workspace of each running server, as a Lua expression
 local servers_where =
   'vim.tbl_map(function(s) return { project = s.project, workspace = s.workspace } end, _G.projects.servers())'
 
-local sock_of = function(root, label)
-  local name, ws = label:match('^([^/]+)/(.+)$')
-  name, ws = name or label, ws or 'default'
-  vim.fn.mkdir(root .. '/servers/' .. name, 'p')
-  return root .. '/servers/' .. name .. '/' .. ws .. '.sock'
+--- Record of the server labelled `label`, e.g. 'beta' or 'beta/feature'
+local record_of = function(root, label)
+  return helpers.record_of(root .. '/servers', label)
 end
+
+-- Address of each server `start_server()` started, by label
+local addrs = {}
+local addr_of = function(label) return (assert(addrs[label], label)) end
 
 --- Starts a real headless nvim as the server labelled `name` (a project, or
 --- `<project>/<workspace>`), with `vim.g.tag` set to `name` and each of `bufs`
@@ -111,16 +111,10 @@ end
 --- @param bufs { name: string, listed: boolean? }[]?
 --- @return integer chan RPC channel to the server
 local start_server = function(root, name, bufs)
-  local sock = sock_of(root, name)
-  local job = vim.fn.jobstart({ 'nvim', '--clean', '--headless', '--listen', sock })
-  local chan
-  local up = vim.wait(5000, function()
-    local ok, c = pcall(vim.fn.sockconnect, 'pipe', sock, { rpc = true })
-    if ok and c ~= 0 then chan = c end
-    return chan ~= nil
-  end, 20)
-  assert(up, 'server did not start: ' .. sock)
-  table.insert(servers, { job = job, chan = chan })
+  local s = helpers.start_server(root .. '/servers', name)
+  local chan = s.chan
+  addrs[name] = s.addr
+  table.insert(servers, s)
   vim.rpcrequest(
     chan,
     'nvim_exec_lua',
@@ -138,11 +132,9 @@ end
 
 local stop_servers = function()
   for _, s in ipairs(servers) do
-    pcall(vim.rpcnotify, s.chan, 'nvim_command', 'qa!')
-    pcall(vim.fn.chanclose, s.chan)
-    pcall(vim.fn.jobstop, s.job)
+    helpers.stop_server(s)
   end
-  servers = {}
+  servers, addrs = {}, {}
 end
 
 --- Like `setup_ws()`, but `status` is real so live servers are probed. Only
@@ -168,9 +160,13 @@ local setup_live = function()
 end
 
 --- Makes the child itself answer as the server labelled `label`, the way a
---- project server sees its own socket.
+--- project server knows itself by the record it wrote.
 local child_listen_as = function(root, label)
-  child.fn.serverstart(sock_of(root, label))
+  child.lua(
+    [[require('plex.internal.servers').register(...)]],
+    { record_of(root, label) }
+  )
+  addrs[label] = child.lua_get('vim.v.servername')
 end
 
 local T = new_set({
@@ -377,8 +373,8 @@ T['M.remove()']['stops every server of the project'] = function()
   start_server(root, 'beta/feature')
   start_server(root, 'delta')
   eq(child.lua_get([[_G.projects.remove('beta')]]), true)
-  eq(vim.fn.filereadable(sock_of(root, 'beta')), 0)
-  eq(vim.fn.filereadable(sock_of(root, 'beta/feature')), 0)
+  eq(vim.fn.filereadable(record_of(root, 'beta')), 0)
+  eq(vim.fn.filereadable(record_of(root, 'beta/feature')), 0)
   eq(child.lua_get(servers_where), { { project = 'delta', workspace = 'default' } })
 end
 
@@ -403,11 +399,11 @@ end
 
 T['M.current()']['resolves cwd to its project'] = function()
   local root = setup_ws({}, 'gamma')
+  -- no `addr`: its server is not running
   eq(child.lua_get('_G.projects.current()'), {
     index = 3,
     name = 'gamma',
     path = root .. '/gamma',
-    addr = root .. '/servers/gamma/default.sock',
   })
 end
 
@@ -612,84 +608,34 @@ end
 
 T['server_dir'] = new_set()
 
---- Permission bits of the folder at `path`, e.g. '700'.
-local mode_of = function(path)
-  return ('%o'):format(bit.band(vim.uv.fs_stat(path).mode, tonumber('777', 8)))
-end
-
-T['server_dir']['is created for this user alone'] = function()
+T['server_dir']['records each server it starts, at its own address'] = function()
   local root = setup_live()
-  eq(mode_of(root .. '/servers'), '700')
-end
-
-T['server_dir']['an open one is closed to other users'] = function()
-  local root = new_projects()
-  vim.fn.mkdir(root .. '/servers', 'p', tonumber('755', 8))
-  child.lua([[require('plex.projects').setup(...)]], { setup_opts(root) })
-  eq(mode_of(root .. '/servers'), '700')
-end
-
---- Sets up with a `server_dir` the child must not trust, as `kind` makes it:
---- 'foreign' belongs to another user, 'link' is a link to a folder. A server
---- listens there as `beta`. Notifications go to `_G.notes`.
-local setup_untrusted = function(kind)
-  local root = new_projects()
-  local real = root .. '/servers'
-  local o = setup_opts(root)
-  if kind == 'link' then
-    vim.fn.mkdir(real, 'p', tonumber('700', 8))
-    o.server_dir = root .. '/link'
-    vim.uv.fs_symlink(real, o.server_dir)
-  end
-  start_server(root, 'beta')
-  child.lua([[
-    _G.notes = {}
-    vim.notify = function(msg) table.insert(_G.notes, msg) end
-    _G.spawned = 0
-    local jobstart = vim.fn.jobstart
-    vim.fn.jobstart = function(...)
-      _G.spawned = _G.spawned + 1
-      return jobstart(...)
-    end
-  ]])
-  if kind == 'foreign' then
-    child.lua(
-      'local uid = vim.uv.getuid() + 1; vim.uv.getuid = function() return uid end'
-    )
-  end
-  child.lua(
-    [[_G.projects = require('plex.projects'); _G.projects.setup(...)]],
-    { o }
+  local addr = child.lua_get([[_G.projects.ensure('beta')]])
+  eq(type(addr), 'string')
+  local rec = vim.json.decode(table.concat(vim.fn.readfile(record_of(root, 'beta'))))
+  eq(rec.addr, addr)
+  eq(child.lua_get([[_G.projects.status('beta', 'default')]]), 'running')
+  eq(
+    child.lua_get([[_G.projects.run('beta', nil, 'return vim.v.servername')]]),
+    addr
   )
+  child.cmd('PlexProjectStop beta')
+  eq(vim.fn.filereadable(record_of(root, 'beta')), 0)
 end
 
-T['server_dir']['is not used when it is not this user’s alone'] = new_set({
-  parametrize = { { 'foreign' }, { 'link' } },
-})
-
-T['server_dir']['is not used when it is not this user’s alone']['by any server'] = function(
-  kind
-)
-  setup_untrusted(kind)
-  local why = kind == 'foreign' and 'belongs to another user' or 'is not a folder'
-  helpers.expect.match(child.lua_get('_G.notes[1]'), why)
-  eq(child.lua_get('_G.projects.servers()'), {})
-  eq(child.lua_get([[_G.projects.status('beta')]]), 'stopped')
+T['server_dir']['a server that is not running is not asked'] = function()
+  setup_live()
   eq(child.lua_get([[_G.projects.run('beta', nil, 'return 1')]]), vim.NIL)
-  eq(child.lua_get([[_G.projects.ensure('beta')]]), vim.NIL)
-  eq(child.lua_get('_G.spawned'), 0)
-  -- said once
-  eq(#child.lua_get('_G.notes'), 1)
 end
 
 T['M.ensure()'] = new_set()
 
-T['M.ensure()']['returns the socket of a running workspace server'] = function()
+T['M.ensure()']['returns the address of a running workspace server'] = function()
   local root = setup_live()
   start_server(root, 'beta/feature')
   eq(
     child.lua_get('_G.projects.ensure(...)', { 'beta', 'feature' }),
-    root .. '/servers/beta/feature.sock'
+    addr_of('beta/feature')
   )
 end
 
@@ -718,9 +664,11 @@ T['M.servers()']['lists running servers by project, default workspace first'] = 
   start_server(root, 'beta/zed')
   start_server(root, 'beta/feature')
   start_server(root, 'beta')
-  -- a socket file left by a server that died
-  vim.fn.mkdir(root .. '/servers/gamma', 'p')
-  vim.fn.writefile({}, root .. '/servers/gamma/default.sock')
+  -- a record left by a server that died
+  vim.fn.writefile(
+    { vim.json.encode({ addr = helpers.dead_addr() }) },
+    record_of(root, 'gamma')
+  )
   eq(child.lua_get(servers_where), {
     { project = 'beta', workspace = 'default' },
     { project = 'beta', workspace = 'feature' },
@@ -730,7 +678,7 @@ T['M.servers()']['lists running servers by project, default workspace first'] = 
   eq(child.lua_get('_G.projects.servers()[2]'), {
     project = 'beta',
     workspace = 'feature',
-    addr = sock_of(root, 'beta/feature'),
+    addr = addr_of('beta/feature'),
     label = 'beta/feature',
   })
 end
@@ -822,14 +770,14 @@ end
 
 T['M.remove_workspace()']['stops its server first'] = function()
   local root = setup_jj()
-  -- `status` is stubbed, so ask the socket itself
-  local sock = sock_of(root, 'alpha/one')
+  -- `status` is stubbed, so ask the server itself
+  start_server(root, 'alpha/one')
+  local sock = addr_of('alpha/one')
   local up = function()
     local ok, chan = pcall(vim.fn.sockconnect, 'pipe', sock, { rpc = true })
     if ok and chan ~= 0 then pcall(vim.fn.chanclose, chan) end
     return ok and chan ~= 0
   end
-  start_server(root, 'alpha/one')
   eq(up(), true)
   eq(child.lua_get([[_G.projects.remove_workspace('alpha', 'one')]]), true)
   eq(up(), false)
@@ -854,8 +802,8 @@ end
 
 T['M.remove_workspace()']['refuses a server with unsaved changes'] = function()
   local root, repo = setup_jj()
-  local sock = sock_of(root, 'alpha/one')
   leave_unsaved(start_server(root, 'alpha/one'))
+  local sock = addr_of('alpha/one')
   eq(child.lua_get([[_G.projects.remove_workspace('alpha', 'one')]]), vim.NIL)
   helpers.expect.match(
     child.lua_get('_G.notes[#_G.notes]'),
@@ -970,7 +918,7 @@ T['M.connect()']['runs :connect for another server, nothing for this one'] = fun
   child.lua([[_G.real_connect('alpha')]])
   eq(cmds(), {})
   child.lua([[_G.real_connect('beta')]])
-  eq(cmds(), { 'connect ' .. vim.fn.fnameescape(sock_of(root, 'beta')) })
+  eq(cmds(), { 'connect ' .. vim.fn.fnameescape(addr_of('beta')) })
 end
 
 T['git'] = new_set()
@@ -1060,11 +1008,8 @@ T['git']['workspaces() lists the worktrees, default first'] = function()
       project = 'alpha',
     },
   })
-  -- each knows its server's address, running or not
-  eq(
-    child.lua_get([[_G.projects.workspaces('alpha')[2].addr]]),
-    child.lua_get([[_G.projects.H.sock_for('alpha', 'one')]])
-  )
+  -- no server is running, so none has an address
+  eq(child.lua_get([[_G.projects.workspaces('alpha')[2].addr]]), vim.NIL)
 end
 
 T['git']['add_workspace() makes a worktree on a new branch'] = function()
