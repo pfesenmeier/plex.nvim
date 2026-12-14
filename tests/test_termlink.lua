@@ -140,10 +140,13 @@ T['H.latest_frame()']['collapses a same-URI link redrawn in the same columns'] =
   eq(uris(H.latest_frame(q({ 0, 'a', 4, 14 }, { 1, 'a', 4, 14 }))), { '1:a' })
 end
 
-T['H.latest_frame()']['uri_only folds a same-URI link across columns'] = function()
-  -- Once a terminal is known to repaint, even a link that reflowed to different
-  -- columns between frames must collapse to its last position.
-  eq(uris(H.latest_frame(q({ 0, 'a', 0, 9 }, { 1, 'a', 5, 20 }), true)), { '1:a' })
+T['H.latest_frame()']['keeps Claude Code’s header and result links to one file'] = function()
+  -- `Write(path)` and `Wrote N lines to path` link the same file on adjacent
+  -- rows; they differ in column span, so both are real links.
+  eq(
+    uris(H.latest_frame(q({ 0, 'a', 8, 60 }, { 1, 'a', 22, 74 }))),
+    { '0:a', '1:a' }
+  )
 end
 
 T['H.latest_frame()']['drops frames before drawing restarted'] = function()
@@ -236,6 +239,38 @@ T['H.flush()']['a repainter’s newer link replaces an older mark of its URI'] =
     { 'moving.lua' }
   )
   eq(#vim.api.nvim_buf_get_extmarks(buf, H.ns, 0, -1, {}), 1)
+
+  H.bufs[buf] = nil
+  vim.api.nvim_buf_delete(buf, { force = true })
+end
+
+T['H.flush()']['a repainter keeps two links to one file in different columns'] = function()
+  -- Claude Code's `Write(path)` header and its `Wrote N lines to path` result
+  -- link the same file. Placing the second must not take away the first.
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(
+    buf,
+    0,
+    -1,
+    false,
+    { 'Write(~/f.md)', 'Wrote 3 lines to ~/f.md' }
+  )
+  H.state(buf).repainting = true
+  local uri = 'file:///home/u/f.md'
+  H.state(buf).ready = { { uri = uri, row = 0, col = 6, end_row = 0, end_col = 12 } }
+  H.flush(buf)
+  H.state(buf).ready = {
+    { uri = uri, row = 0, col = 6, end_row = 0, end_col = 12 },
+    { uri = uri, row = 1, col = 17, end_row = 1, end_col = 23 },
+  }
+  H.flush(buf)
+  local texts = vim.tbl_map(
+    function(l) return l.text end,
+    vim.tbl_values(H.bufs[buf].links)
+  )
+  table.sort(texts)
+  eq(texts, { '~/f.md', '~/f.md' })
+  eq(#vim.api.nvim_buf_get_extmarks(buf, H.ns, 0, -1, {}), 2)
 
   H.bufs[buf] = nil
   vim.api.nvim_buf_delete(buf, { force = true })

@@ -124,7 +124,8 @@ H.ns = vim.api.nvim_create_namespace('PlexTermLink')
 ---
 --- `pending` - half-open OSC 8 sequence, awaiting its closer.
 ---
---- `links` - extmark id => the link's URI and the text it was placed over.
+--- `links` - extmark id => the link's URI, the text it was placed over and
+--- the screen-cell columns it spans.
 ---
 --- `queued` - closed links awaiting their text; see `H.flush`.
 ---
@@ -136,21 +137,19 @@ H.ns = vim.api.nvim_create_namespace('PlexTermLink')
 ---
 --- `flush_scheduled` - a flush is already scheduled.
 ---
---- `repainting` - the terminal was seen to repaint, which forces same-URI
---- deduping in `H.flush`. A sequential producer -- rg, ls, grep -- only ever
---- appends at the frontier, so it stays unset and every link it emits is placed
---- (rg's file heading and its match line share a URI yet both are real). A TUI
---- redraws from the top, which `H.on_lines_change` catches. Sticky: once a
---- terminal has repainted, later sequential output there keeps deduping (a lost
---- click, never a wrong file), which in practice does not arise since TUIs get
---- their own terminal.
+--- `repainting` - the terminal was seen to repaint, so a newly placed link
+--- replaces older marks of its URI and column span in `H.flush`. A sequential
+--- producer -- rg, ls, grep -- only ever appends at the frontier, so it stays
+--- unset and every link it emits is kept. A TUI redraws from the top, which
+--- `H.on_lines_change` catches. Sticky: once a terminal has repainted, it
+--- stays set.
 ---
 --- `high_water` - highest row the buffer has ever populated. A write starting
 --- at row 0 once a later row exists is a top-of-screen redraw, not an append
 --- -- see `H.on_lines_change`.
 --- @class plex.TermLinkState
 --- @field pending { uri: string, row: integer, col: integer }?
---- @field links table<integer, { uri: string, text: string }>
+--- @field links table<integer, { uri: string, text: string, col: integer, end_col: integer }>
 --- @field queued { uri: string, row: integer, col: integer, end_row: integer, end_col: integer }[]?
 --- @field ready table[]?
 --- @field flush_scheduled boolean?
@@ -280,6 +279,13 @@ H.schedule_flush = function(buf)
   end)
 end
 
+--- Identity of a link across repaints: its URI and screen-cell column span.
+--- @param l { uri: string, col: integer?, end_col: integer? }
+--- @return string
+H.link_key = function(l)
+  return l.uri .. '\0' .. tostring(l.col) .. '\0' .. tostring(l.end_col)
+end
+
 --- Narrows a flush batch to the links the synced buffer actually shows.
 ---
 --- Nvim can process several repaints before syncing the buffer once, and the
@@ -293,28 +299,20 @@ end
 ---    twice is one link seen across frames; only its last row matches the buffer.
 ---
 --- What makes "the same link" is the catch. Keying on the URI alone folds away
---- rg's file heading and its first match line, which legitimately share a URI
---- yet sit in different columns and coexist. Keying on URI *and column span*
---- keeps those two while still collapsing a scrolling redraw, whose columns are
---- identical every frame. `uri_only` is the stronger fold, used once a terminal
---- is known to repaint (`repainting` in `H.bufs`), where even a horizontally reflowed link
---- must collapse.
----
---- Anything ambiguous is dropped: a missing link costs a click, a link anchored
---- to unrelated text opens the wrong file.
+--- two links to one file that coexist: rg's file heading and its first match
+--- line, or Claude Code's `Write(path)` header and the `Wrote N lines to path`
+--- line under it. Those sit in different columns. Keying on URI *and column
+--- span* keeps them while still collapsing a scrolling redraw, whose columns
+--- are identical every frame.
 --- @param queue { uri: string, row: integer, col: integer, end_col: integer }[]
---- @param uri_only? boolean fold every same-URI link, ignoring its columns
 --- @return table[]
-H.latest_frame = function(queue, uri_only)
+H.latest_frame = function(queue)
   local first = 1
   for i = 2, #queue do
     if queue[i].row < queue[i - 1].row then first = i end
   end
 
-  local key = function(l)
-    if uri_only then return l.uri end
-    return l.uri .. '\0' .. tostring(l.col) .. '\0' .. tostring(l.end_col)
-  end
+  local key = H.link_key
 
   local last_of = {}
   for i = first, #queue do
@@ -342,10 +340,9 @@ H.flush = function(buf)
   st.ready = nil
   if not vim.api.nvim_buf_is_valid(buf) then return end
 
-  -- Fold repeats down to the frame the buffer actually shows. A known repainter
-  -- folds by URI alone; otherwise by URI and column span, which keeps rg's file
-  -- heading alongside its same-URI match line while still collapsing a redraw.
-  for _, link in ipairs(H.latest_frame(queue, st.repainting)) do
+  -- Fold repeats down to the frame the buffer actually shows, by URI and
+  -- column span: a redraw collapses, two links to one file both stay.
+  for _, link in ipairs(H.latest_frame(queue)) do
     -- The queued coordinates are screen cells; resolve them against the synced
     -- line to bytes. A nil means the line has not reached that cell yet, so the
     -- link text is not here -- same "not placeable against this sync" drop the
@@ -359,12 +356,13 @@ H.flush = function(buf)
 
     if scol and ecol then
       -- A repainter re-emits its links every frame, so a mark an earlier
-      -- frame left for this URI is out of date now, and may sit on other
+      -- frame left for this link is out of date now, and may sit on other
       -- text: a sync can land mid-frame, after the next frame has overwritten
-      -- the row an older link was queued for.
+      -- the row an older link was queued for. Only the same URI *and* column
+      -- span counts as this link; another link to the same file stays.
       if st.repainting then
         for id, old in pairs(st.links) do
-          if old.uri == link.uri then H.forget(buf, id) end
+          if H.link_key(old) == H.link_key(link) then H.forget(buf, id) end
         end
       end
 
@@ -396,6 +394,8 @@ H.flush = function(buf)
       -- The text is the staleness key: see `PlexTermLink.get_link()`.
       st.links[id] = {
         uri = link.uri,
+        col = link.col,
+        end_col = link.end_col,
         text = table.concat(
           vim.api.nvim_buf_get_text(buf, link.row, scol, link.end_row, ecol, {}),
           '\n'

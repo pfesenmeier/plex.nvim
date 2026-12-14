@@ -35,8 +35,11 @@
   URI were merged: rg's file heading lost its link to the match line below.
 - In a terminal that repaints, as Claude Code's does, a link from an older
   frame could stay on whatever text later took its place, so a click there
-  opened that link's file. A newer frame's link now replaces every older
-  mark of its URI.
+  opened that link's file. A newer frame's link now replaces older marks of
+  its URI that span the same columns.
+- Keeps every link to one file in a terminal that repaints. Claude Code's
+  `Write(path)` header and the `Wrote N lines to path` line under it link
+  the same file, and only the second stayed clickable.
 - `get_link(buf, row, col)` gives the URI of the link at a position, and
   `get_links(buf)` every link of a terminal with its range, so links can be
   scripted without a click.
