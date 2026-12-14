@@ -57,8 +57,10 @@ It creates no commands and no mappings.
 
 # Limitations ~
 
-- Supported on Windows only through WSL: natively, agent statuses can't
-  reach nvim.
+- Supported on Windows only through WSL. Agents run in the workspace
+  servers of |plex.projects|, and on Windows such a server shows no output
+  in its terminals: the agent's terminal stays blank and its status never
+  arrives.
 
 ------------------------------------------------------------------------------
                                                             *PlexAgents.setup()*

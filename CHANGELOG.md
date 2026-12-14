@@ -61,8 +61,9 @@
   edits made since jj last ran there were deleted with the folder.
 - Removing a jj workspace whose folder is gone works with newer jj, which
   lists no folder for it.
-- Works the same on Windows, macOS and Linux, and on Windows without WSL.
-  A server now listens at nvim's own default address (a named pipe on
+- Servers work the same on Windows, macOS and Linux, and on Windows
+  without WSL. Terminals in a server don't: on Windows a server shows no
+  output in them, so agents still need WSL there. A server now listens at nvim's own default address (a named pipe on
   Windows, a socket in nvim's private run folder elsewhere) instead of
   `<server_dir>/<project>/<ws>.sock`, and records that address in
   `<server_dir>/<project>/<ws>.json` while it runs. `server_dir` now

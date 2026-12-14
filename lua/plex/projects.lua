@@ -110,6 +110,10 @@
 --- As it starts, a server records that address in
 --- `<server_dir>/<project>/<workspace>.json`; as it quits, it deletes the
 --- record. A record whose server no longer answers is deleted when found.
+---
+--- On Windows a server shows no output in its terminals: a terminal opened in
+--- one stays blank. Open terminals in the nvim you run yourself, and use WSL
+--- for agents (|plex.agents|).
 ---@tag PlexProjects
 
 local rpc = require('plex.internal.rpc')

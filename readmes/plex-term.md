@@ -55,8 +55,9 @@ listing in plex.projects and plex.explorer; nothing is specific to Claude
 Code. One that doesn't can be wrapped by a program that reports for it, or
 report from Lua with `PlexTerm.report_buf()`.
 
-Supported on Windows only through WSL: ConPTY, which nvim's terminal runs on
-natively there, drops OSC 7501.
+Works on Windows without WSL in an nvim you run yourself. A workspace server
+of plex.projects on Windows shows no output in its terminals, so it has
+nothing to read there.
 
 ## Installation
 

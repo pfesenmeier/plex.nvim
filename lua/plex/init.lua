@@ -18,9 +18,10 @@
 --- when it reports it through the agent status protocol, OSC 7501
 --- (|PlexTerm-protocol|).
 ---
---- Supported on Windows only through WSL. Agent status travels as OSC 7501
---- through the terminal, and ConPTY, which nvim's terminal runs on natively
---- there, drops it.
+--- On Windows, |plex.projects|, |plex.term| and |plex.termlink| work without
+--- WSL; |plex.agents| and |plex.explorer| need it. Agents run in workspace
+--- servers, and on Windows such a server shows no output in its terminals, so
+--- neither the agent nor its OSC 7501 status shows up.
 ---
 --- Table of contents:
 ---@toc

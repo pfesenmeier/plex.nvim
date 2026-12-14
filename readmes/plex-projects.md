@@ -19,7 +19,8 @@ page for installation, dependencies and common design principles.
   demand. Each listens at nvim's own default address (a named pipe on
   Windows, a socket in nvim's private run folder elsewhere), so it works the
   same on every platform, and records it in
-  `<server_dir>/<project>/<workspace>.json` while it runs.
+  `<server_dir>/<project>/<workspace>.json` while it runs. On Windows a
+  server shows no output in its terminals, so agents need WSL there.
   Workspaces are jj workspaces in a jj repo and git worktrees in any other
   git repo. The project's own folder is its `default` workspace, so a folder
   in no repo has just that one.

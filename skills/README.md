@@ -59,8 +59,8 @@ your agent's skills folder. Linking to your plugin manager's copy keeps the
 skills in step with the plugin when it updates.
 
 Requirements: Neovim 0.10 or later on `PATH` (the scripts run under
-`nvim -l`), and the agent started from a Neovim terminal. Not supported on
-Windows: the scripts start through a shebang.
+`nvim -l`), and the agent started from a Neovim terminal. On Windows the
+shebang doesn't work: run a script as `nvim -l <path>/nvim-run`.
 
 ## Permissions
 
