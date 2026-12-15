@@ -29,6 +29,18 @@ Servers.register_cmd = function(record)
   return 'lua ' .. code .. ('(%q)'):format(record)
 end
 
+--- Ex command for `nvim --cmd` that gives a Windows nvim with no console a
+--- console that has no window. A server starts detached, which on Windows
+--- leaves it with no console, so each console program it ran (`rg`, `git`,
+--- `jj`) opened a console window of its own that flashed on screen. Those
+--- programs now share the hidden one. Does nothing in an nvim that has a
+--- console already, or on Windows older than 11 24H2, which lacks the call.
+---@return string
+Servers.console_cmd = function()
+  local code = H.code_console:gsub('%s*\n%s*', ' ')
+  return 'lua ' .. code
+end
+
 --- Makes this nvim the server of record `record`, as `Servers.register_cmd()`
 --- does for a new one. For tests, and for an nvim started by hand.
 ---@param record string
@@ -131,7 +143,7 @@ Servers.new = function(dir, notify)
 
     if claimed then
       -- progpath, not 'nvim': run the same nvim binary as this one
-      vim.fn.jobstart({
+      local args = {
         vim.v.progpath ~= '' and vim.v.progpath or 'nvim',
         '--headless',
         '--cmd',
@@ -143,7 +155,11 @@ Servers.new = function(dir, notify)
         -- terminal.
         '--cmd',
         'set background=' .. vim.o.background,
-      }, {
+      }
+      if vim.fn.has('win32') == 1 then
+        vim.list_extend(args, { '--cmd', Servers.console_cmd() })
+      end
+      vim.fn.jobstart(args, {
         detach = true,
         -- an inherited listen address would replace nvim's default one
         env = { NVIM_LISTEN_ADDRESS = '' },
@@ -223,6 +239,24 @@ H.code_register = [[
       end,
     })
   end)
+]]
+
+-- Run in a new Windows server by `--cmd`. AllocConsoleWithOptions with mode 2
+-- (ALLOC_CONSOLE_MODE_NO_WINDOW) makes a console with no window, and leaves
+-- one that is already attached alone. The cdef is in a pcall because running
+-- this twice would define the struct twice, and the call is in one because
+-- kernel32 has no such function before Windows 11 24H2.
+-- Written to be joined into one line: no comments, no `|`.
+H.code_console = [[
+  (function()
+    local ffi = require('ffi')
+    pcall(ffi.cdef, [=[
+      typedef struct { int mode; int useShowWindow; unsigned short showWindow; } plex_alloc_console_options;
+      long AllocConsoleWithOptions(plex_alloc_console_options *options, int *result);
+    ]=])
+    local options = ffi.new('plex_alloc_console_options', { mode = 2 })
+    pcall(function() ffi.C.AllocConsoleWithOptions(options, ffi.new('int[1]')) end)
+  end)()
 ]]
 
 -- The record at `path` as a table, or nil when there is none. A claim (see

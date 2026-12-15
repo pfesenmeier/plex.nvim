@@ -46,6 +46,13 @@
 
 ### plex.projects
 
+- On Windows, a workspace's server no longer flashes a console window each
+  time it runs a program such as `rg`, `git` or `jj`, for example when
+  opening a file picker. A server starts detached, which on Windows left it
+  with no console, so each program got a console window of its own. A
+  server now makes a console with no window as it starts, and the programs
+  it runs share it. Needs Windows 11 24H2 or later; on older Windows the
+  windows still flash.
 - `:PlexProjectAdd` with no folder lists folders itself, so `fd` is no
   longer needed. The list now stops at a jj or git repo rather than going
   into it, where `fd` went in and skipped only what was gitignored.

@@ -85,6 +85,20 @@ T['start()']['records the address nvim chose, and runs there'] = function()
   eq(vim.fs.normalize(cwd), vim.fs.normalize(root))
 end
 
+T['start()']['gives programs the server runs no console window on Windows'] = function()
+  if vim.fn.has('win32') == 0 then
+    MiniTest.skip('only Windows gives a detached process no console')
+  end
+  local root = new_pool()
+  local addr = start(root, 'alpha')
+  -- an nvim the server runs, as it would run rg or git, says whether it got a console window
+  local has_window = child.lua_get(
+    [[_G.pool.run(..., "local probe = 'lua local ffi = require([=[ffi]=]) ffi.cdef([=[void* GetConsoleWindow(void);]=]) io.stdout:write(tostring(ffi.C.GetConsoleWindow() ~= nil))' return vim.system({ vim.v.progpath, '--clean', '--headless', '-c', probe, '-c', 'q' }):wait().stdout")]],
+    { addr }
+  )
+  eq(has_window, 'false')
+end
+
 T['start()']['returns a running server rather than start another'] = function()
   local root = new_pool()
   local addr = start(root, 'alpha')
